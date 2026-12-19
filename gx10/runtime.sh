@@ -10,7 +10,7 @@ for tool in nibbler nibbler-run gx10-probe gx10-check; do
     fi
 done
 version_info=$("$bin/nibbler" --help)
-if [[ $version_info != 'nibbler 0.4.4-gx10.1 '* ]]; then
+if [[ $version_info != 'nibbler 0.4.4-gx10.2 '* ]]; then
     echo "Wrong nibbler version in $bin. Reinstall nibbler-gx10." >&2
     exit 1
 fi

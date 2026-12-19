@@ -1,4 +1,4 @@
-# Nibbler GX10 双模型中文控制台 · 0.4.4-gx10.1
+# Nibbler GX10 双模型中文控制台 · 0.4.4-gx10.2
 
 适用华硕 Ascent GX10 / GB10，DGX OS 或 Ubuntu 24.04 ARM64。此为非官方社区移植版。安装包包含中文 WebUI、用户级 systemd 服务、ARM64 推理程序与 CUDA 13.5 静态运行时。保留原厂 NVIDIA 驱动，无需安装 Docker、Node.js、CUDA Toolkit 或编译器。
 
@@ -9,20 +9,25 @@
 
 **管理密钥可以控制服务和读取推理密钥，请只交给管理员。** 新装时两个端口默认监听所有 IPv4 接口，均为明文 HTTP。请仅在可信局域网使用，不要做公网端口映射。希望仅通过 SSH 访问时，先看第 3 节。
 
+## 0.4.4-gx10.2 兼容修复
+
+修复 gx10.1 在执行硬件自检前因驱动 API 13.0 小于运行时 13.5 而直接退出的问题。包仍使用 CUDA 13.5 静态运行时和原生 sm_121a 内核，无需为运行本包额外安装 Toolkit。相同 CUDA 主版本下会继续执行 GPU 探针。仅看到 trying minor version compatibility 属于提示，最终应看到 GX10 OK。若启动仍失败，请保留完整输出和 nvidia-smi 信息，尤其是失败的 CUDA 调用及错误码。不要照旧版提示安装 Windows 驱动。详见 [NVIDIA CUDA 小版本兼容说明](https://docs.nvidia.com/deploy/cuda-compatibility/latest/minor-version-compatibility.html)。
+
 ## 1. 安装或升级
 
-将 deb 放到 GX10 主目录。在旧服务窗口按 Ctrl+C 停止旧引擎。若已运行 gx10.4、gx10.5 或本版后台服务，先执行 `systemctl --user stop nibbler-gx10.service`。用原来下载模型的普通账户操作，保留旧模型、当前模型选择和 server.json。安装后由你选择何时启动管理端，安装脚本不会自行开放端口或下载权重。
+将 deb 放到 GX10 主目录。在旧服务窗口按 Ctrl+C 停止旧引擎。若已运行 0.4.3 系列、0.4.4-gx10.1 或本版后台服务，先执行 `systemctl --user stop nibbler-gx10.service`。用原来下载模型的普通账户操作，保留旧模型、当前模型选择和 server.json。安装后由你选择何时启动管理端，安装脚本不会自行开放端口或下载权重。
 
 ```bash
 cd "$HOME"
-sudo apt install ./nibbler-gx10_0.4.4-gx10.1_arm64.deb
+sudo apt install ./nibbler-gx10_0.4.4-gx10.2_arm64.deb
 nibbler-gx10 --version
+nibbler-gx10 check
 nibbler-gx10 paths
 nibbler-gx10 web-key
 hostname -I
 ```
 
-确认版本包含 `0.4.4-gx10.1`。复制管理密钥。若旧版手动设置了 HOST、PORT 或 NIBBLER_API_KEY，先阅读第 4 节。模型不在默认路径时，启动前按第 3 节设置 MODELS。
+确认版本包含 `0.4.4-gx10.2`。复制管理密钥。若旧版手动设置了 HOST、PORT 或 NIBBLER_API_KEY，先阅读第 4 节。模型不在默认路径时，启动前按第 3 节设置 MODELS。
 
 ## 2. 打开 WebUI
 
@@ -39,7 +44,7 @@ systemctl --user status nibbler-gx10.service --no-pager
 
 在 Windows 浏览器打开 `http://192.0.2.10:8086/`，把示例 IP 换成上一步显示的 GX10 局域网地址。GX10 本机可用 `http://127.0.0.1:8086/`。输入管理密钥，刷新页面后需要重新登录。引擎启动后，8085 根路径提供上游仪表盘。中文管理和模型切换仍使用 8086。
 
-1. **从 gx10.4 或 gx10.5 升级**后请按 Ctrl+F5 刷新控制台。沿用现有模型目录和已保存的模型选择，无需重新下载。要用 Le-Labs，请按下一节选择版本卡片。首次安装时先运行「模型管理 → 硬件自检」。
+1. **从旧版升级**后请按 Ctrl+F5 刷新控制台。沿用现有模型目录和已保存的模型选择，无需重新下载。要用 Le-Labs，请按下一节选择版本卡片。首次安装时先运行「模型管理 → 硬件自检」。
 2. 等待状态显示「推理就绪」。打开「在线对话」，发送“用一句话介绍太阳系”。进一步验收可在 GX10 运行 `nibbler-gx10 smoke`。
 3. **修改设置**前先停止引擎。在「服务设置」修改端口、API Key、上下文、KV 缓存、并发、图片理解、下载镜像或随管理服务自动加载模型。保存后重新启动引擎。新密钥留空且不勾随机生成时，保留旧值。
 4. 「运行概览」显示 GPU 读数、系统统一内存估算、活跃槽位、请求和速度。速度取自活跃槽位的合计，短请求可能落在采样间隔内。GPU 指标由 nvidia-smi 提供，不支持的指标显示暂无读数。统计随引擎重启重置。
@@ -290,7 +295,7 @@ accept 默认使用 18086 端口，顺序加载模型执行普通解码、投机
 
 ```bash
 cd "$HOME"
-dpkg-deb -x ./nibbler-gx10_0.4.4-gx10.1_arm64.deb "$HOME/.local/opt/nibbler-gx10"
+dpkg-deb -x ./nibbler-gx10_0.4.4-gx10.2_arm64.deb "$HOME/.local/opt/nibbler-gx10"
 "$HOME/.local/opt/nibbler-gx10/usr/bin/nibbler-gx10" web
 ```
 

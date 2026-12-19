@@ -1,6 +1,6 @@
 # Nibbler GX10
 
-面向 ASUS Ascent GX10（NVIDIA GB10）的 Linux ARM64 本地推理服务。基于 [Nibbler v0.4.4](https://github.com/HelgeMagnusKeck/Nibbler/tree/v0.4.4) 开发，提供中文 WebUI、双模型管理和 Debian 打包脚本。当前社区版本为 `0.4.4-gx10.1`，由社区独立维护。
+面向 ASUS Ascent GX10（NVIDIA GB10）的 Linux ARM64 本地推理服务。基于 [Nibbler v0.4.4](https://github.com/HelgeMagnusKeck/Nibbler/tree/v0.4.4) 开发，提供中文 WebUI、双模型管理和 Debian 打包脚本。当前社区版本为 `0.4.4-gx10.2`，由社区独立维护。
 
 [安装与升级](docs/Nibbler-GX10-Quickstart.md) · [模型清单](installer/models.json) · [上游与变更](docs/UPSTREAM.md) · [MIT 许可证](LICENSE)
 
@@ -18,7 +18,7 @@
 | 平台 | Linux aarch64，Ubuntu 24.04 或相应 DGX OS |
 | 硬件 | GB10，CUDA 计算能力 12.1，目标架构 `sm_121a` |
 | 存储 | 单模型建议至少 55 GB 可用空间，两版共存建议 110 GB |
-| 驱动 | 兼容 CUDA 13.5 的 NVIDIA 驱动，先用 `nvidia-smi` 检查 |
+| 驱动 | CUDA 13.x 或更高的驱动 API，具体功能用 `nibbler-gx10 check` 验证 |
 
 仓库不包含模型、驱动或编译工具链。已有安装包时可以跳过编译，直接参阅 [Quickstart](docs/Nibbler-GX10-Quickstart.md)。
 
@@ -30,7 +30,7 @@
 sudo apt install build-essential g++-14 cmake ninja-build libcurl4-openssl-dev python3 dpkg-dev curl
 export CUDA_HOME=/usr/local/cuda
 JOBS=4 bash package.sh
-sudo apt install ./dist/nibbler-gx10_0.4.4-gx10.1_arm64.deb
+sudo apt install ./dist/nibbler-gx10_0.4.4-gx10.2_arm64.deb
 nibbler-gx10 check
 ```
 

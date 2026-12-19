@@ -10,6 +10,7 @@
 #endif
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <format>
 #include <vector>
@@ -56,24 +57,28 @@ Result<void> check(cudaError_t status, std::string_view what) {
 const DeviceInfo& device() { return g_device; }
 
 Result<DeviceInfo> start(const StartOptions& options) {
-    // Plain words for the two ways a start fails on another laptop before anything is checked (docs/spec/15 2.1:
-    // the device needs driver 616.41 or later; the driver must support the CUDA runtime this build talks to).
-    constexpr const char* kNotN1X = "this build runs only on the NVIDIA N1X (compute capability 12.1)";
-    auto too_old = [](int driver, int runtime) {
-        return fail("the NVIDIA driver is too old: it supports CUDA {}.{}, this build needs CUDA {}.{}. Update the NVIDIA "
-                    "driver to 616.41 or later (one for CUDA {}.{}: NVIDIA app > Drivers), then start again",
-                    driver / 1000, driver % 1000 / 10, runtime / 1000, runtime % 1000 / 10, runtime / 1000,
-                    runtime % 1000 / 10);
-    };
+    constexpr const char* kNotN1X = "this GX10 build requires a GB10 (cc 12.1, 48 SMs, mapped host memory)";
     int driver = 0, runtime = 0;
     FP4_CUDA(cudaDriverGetVersion(&driver));    // neither call creates a context
     FP4_CUDA(cudaRuntimeGetVersion(&runtime));
     if (driver == 0)
-        return fail("no NVIDIA driver was found: install the NVIDIA driver 616.41 or later; {}", kNotN1X);
-    if (driver < runtime) return too_old(driver, runtime);
+        return fail("no NVIDIA driver was found; check nvidia-smi on the GX10");
+    // This build ships native sm_121a cubins. Within a CUDA major family, let
+    // actual API calls and the hardware probe decide feature availability.
+    constexpr auto older_major = [](int api, int rt) { return api / 1000 < rt / 1000; };
+    static_assert(!older_major(13000, 13050) && older_major(12090, 13050) &&
+                  !older_major(13050, 13050) && !older_major(14000, 13050));
+    if (older_major(driver, runtime))
+        return fail("CUDA driver API {}.{} is too old for runtime {}.{}; check DGX OS driver updates",
+                    driver / 1000, driver % 1000 / 10, runtime / 1000, runtime % 1000 / 10);
+    if (driver < runtime)
+        std::fprintf(stderr, "GX10: CUDA driver API %d.%d, runtime %d.%d; trying minor version compatibility "
+                     "with native sm_121a kernels.\n", driver/1000, driver%1000/10, runtime/1000, runtime%1000/10);
     auto early = [&](cudaError_t status, std::string_view what) -> Result<void> {
         if (status == cudaErrorInsufficientDriver || status == cudaErrorCallRequiresNewerDriver)
-            return too_old(driver, std::max(runtime, CUDART_VERSION));
+            return fail("{}: {} (CUDA error {}, driver API {}.{}, runtime {}.{}); check DGX OS driver updates",
+                        what, cudaGetErrorString(status), static_cast<int>(status),
+                        driver/1000, driver%1000/10, runtime/1000, runtime%1000/10);
         if (status == cudaErrorNoDevice) return fail("no NVIDIA GPU was found: {}", kNotN1X);
         return check(status, what);
     };
@@ -97,9 +102,9 @@ Result<DeviceInfo> start(const StartOptions& options) {
     FP4_CUDA(cudaDeviceGetAttribute(&d.l2_bytes, cudaDevAttrL2CacheSize, 0));
     FP4_CUDA(cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, 0));
     FP4_CUDA(cudaDeviceGetAttribute(&can_map, cudaDevAttrCanMapHostMemory, 0));
-    if (d.cc_major != 12 || d.cc_minor != 1 || !integrated || !can_map)
-        return fail("{}; this computer's GPU is '{}' (compute capability {}.{}, integrated {}, can map host memory {})",
-                    kNotN1X, d.name, d.cc_major, d.cc_minor, integrated, can_map);
+    if (d.cc_major != 12 || d.cc_minor != 1 || d.sms != 48 || !can_map)
+        return fail("{}; this computer's GPU is '{}' (compute capability {}.{}, {} SMs, integrated {}, can map host memory {})",
+                    kNotN1X, d.name, d.cc_major, d.cc_minor, d.sms, integrated, can_map);
     d.driver_version = driver;
     d.runtime_version = runtime;
     FP4_CUDA(cudaMemGetInfo(&d.cuda_free, &d.cuda_total));

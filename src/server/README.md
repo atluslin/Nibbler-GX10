@@ -302,7 +302,7 @@ where that folder came from, and "run the Nibbler installer again, or start with
 an error: the engine starts without dense_w4 (slower) and says so.
 
 Other start errors in plain words (stderr, exit code 1): not an N1X ("this build runs only on the NVIDIA N1X (compute
-capability 12.1)"), a driver older than the CUDA runtime ("update the NVIDIA driver to 616.41 or later"), a GPU share
+capability 12.1)"), a driver with an older CUDA major version or a missing required feature, a GPU share
 without room for the device block (the GiB needed and free, and "NVIDIA app > System > Advanced > GPU memory (set at
 least 32 GB), then restart"), and too little free RAM or shared GPU memory for the pinned tables, or a share another
 program holds (src/engine README "Memory plan": checked before the first big allocation, with the share the NVIDIA

@@ -2,6 +2,10 @@
 
 本项目从 [HelgeMagnusKeck/Nibbler v0.4.4](https://github.com/HelgeMagnusKeck/Nibbler/tree/3bf184a49ffbdcd3399409a2312cc139c86b1cbb) 提取 Linux 推理服务、CUDA 内核、模型加载和构建所需的第三方组件。Windows 应用、上游大型测试数据和独立安装器未收录。
 
+## 0.4.4-gx10.2
+
+恢复 GX10 上的 CUDA 小版本兼容检测。保留跨主版本最低要求和真实 CUDA 错误检查。硬件识别采用计算能力 12.1、48 SM 和可映射主机内存，不依赖 integrated 标志。探针和引擎共用此逻辑。
+
 ## 0.4.4-gx10.1
 
 - 参考 [DGX Spark PR #2](https://github.com/HelgeMagnusKeck/Nibbler/pull/2) 的实机记录和[分支提交](https://github.com/radhakrisri/Nibbler/commit/1c78adb3f9f59d90eba9a87af57d33f00a1b1418)。沿用上游的 ARM 有符号 char、浮点收缩设置与 Linux 读盘回退。

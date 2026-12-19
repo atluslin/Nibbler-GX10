@@ -13,7 +13,7 @@ action=${1:---help}
 if (($#)); then shift; fi
 usage(){
 cat <<'HELP'
-Nibbler GX10 0.4.4-gx10.1 · Linux ARM64 · GB10
+Nibbler GX10 0.4.4-gx10.2 · Linux ARM64 · GB10
 用法  nibbler-gx10 <命令>
   web           启动中文 WebUI，默认 0.0.0.0:8086，可设置 WEB_HOST、WEB_PORT
   web-key       查看独立管理密钥（首次自动生成）
