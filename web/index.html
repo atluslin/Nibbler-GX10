@@ -1,0 +1,42 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Nibbler · GX10 控制台</title><link rel="stylesheet" href="/style.css">
+<body>
+<template id="brand"><svg viewBox="0 0 40 40" width="35" height="35" fill="none" stroke="currentColor" stroke-width="5" stroke-linecap="round"><path d="M6 30V10l14 20V10l14 20V10"/></svg><strong>Nibbler</strong></template>
+<div id="login"><form id="signin"><div class="brand"></div><h1>登录 GX10 控制台</h1><p>在 GX10 终端运行以下命令，获取管理密钥。</p><code>nibbler-gx10 web-key</code><input id="secret" type="password" autocomplete="current-password" placeholder="输入管理密钥" required><button class="primary">登录控制台 →</button><div id="loginerr" role="alert"></div><small>管理密钥与推理 API Key 分开使用</small></form></div>
+<div id="shell" hidden><aside><div class="brand"></div><small>GX10 工作站</small><nav></nav><footer><b>GB10 · ARM64</b><small>0.4.4-gx10.1</small><button id="exit">退出登录</button></footer></aside>
+<main><header><h1 id="title"></h1><span id="status"></span><button id="power" class="primary">启动引擎</button></header>
+<div id="notice" role="status"></div>
+<section id="dash">
+<div class="box model"><div><small id="activeName">当前模型</small><h2>Qwen4-35B-A3B</h2><span class="tag">NVFP4</span> <span class="tag">DFlash 2</span> <span id="visiontag" class="tag"></span></div><div><small>OpenAI 兼容接口</small><code id="baseurl"></code><p id="uptime"></p></div><div class="buttons"><button id="restart">重启</button><button id="jump">在线对话 ↗</button></div></div>
+<div class="grid" id="gauges"></div>
+<div class="split"><article class="box"><div class="row"><h3>实时生成速度</h3><small>最近 60 次采样</small></div><strong id="rate">—</strong> tok/s<canvas id="chart"></canvas></article>
+<article class="box"><h3>推理统计</h3><div id="stats"></div></article></div>
+<article class="box"><div class="row"><h3>最近请求</h3><small id="update"></small></div><div class="scroll"><table><thead><tr><th>时间</th><th>接口</th><th>输入 token</th><th>输出 token</th><th>速度 tok/s</th><th>DFlash 接受率</th><th>耗时 s</th></tr></thead><tbody id="requests"></tbody></table></div></article>
+</section>
+<section hidden id="models">
+<div class="editions">
+<button id="nvidia" class="edition"><small>官方版 · 4 个分片</small><strong>NVIDIA NVFP4</strong><span id="nvidiaState"></span></button>
+<button id="lelabs" class="edition"><small>破限制版 · 11 个分片</small><strong>Le-Labs Uncensored</strong><span id="lelabsState"></span></button>
+</div>
+<article class="box"><div class="row"><h2 id="chosen"></h2><button data-act="check">硬件自检</button></div><p id="dir"></p><progress id="bar" max="100"></progress><p id="progress"></p><div class="buttons"><button data-act="fetch" class="primary">下载 / 续传</button><button data-act="verify">SHA-256 校验</button><button id="load">加载模型</button><button id="cancel">停止任务</button></div><p id="result"></p><small>选择上方版本卡片查看文件。下载和校验前请停止引擎。两个版本共享 DFlash 2 和 W4，加速文件仅用于兼容的矩阵。切换会中断当前请求，保留磁盘文件。</small></article>
+<article class="box"><h3>文件清单</h3><div class="scroll"><table><thead><tr><th>相对路径</th><th>目标大小</th><th>本地状态</th></tr></thead><tbody id="files"></tbody></table></div></article></section>
+<section hidden id="chat"><article class="box chatbox"><div class="row"><h3 id="chatTitle">Qwen4-35B-A3B</h3><button id="clear">新对话</button></div><div id="thread"></div><form id="ask"><textarea id="prompt" rows="3" placeholder="输入问题，Enter 发送，Shift + Enter 换行"></textarea><div class="buttons"><select id="effort" aria-label="思考强度"><option value="none">关闭思考</option><option value="low">低强度思考</option><option value="high">高强度思考</option></select><label class="upload">＋ 图片<input type="file" accept="image/png,image/jpeg" id="photo" hidden></label><small id="filename"></small><button class="primary" id="send">发送 ↑</button></div></form></article></section>
+<section hidden id="bench">
+<article class="box"><div class="row"><h2>DGX Spark 实机诊断</h2><span class="tag">spark-check.py</span></div>
+<p>使用固定提示、温度 0 和种子 42，分别测量代码、中文写作、思考和提示读取。请先启动引擎，测试时暂停其他请求。</p>
+<div class="buttons"><button id="quick" class="primary">快速测试</button><button id="full">完整测试</button><button id="abortTest">停止测试</button><button id="exportReport">下载最近报告</button></div>
+<p id="teststate"></p><small>完整测试增加 32K 读取和四路并发。上下文不足 49152、槽位少于 4 或未启用视觉时，相关项目会跳过。结果与模型版本及任务有关。</small></article>
+<article class="box"><h3>最近一次报告</h3><p id="tested"></p>
+<div class="scroll"><table><thead><tr><th>任务</th><th>token 数</th><th>速度 tok/s</th><th>DFlash 接受率</th></tr></thead><tbody id="measure"></tbody></table></div><p id="skips"></p></article>
+<article class="box"><h3>测试输出</h3><pre id="testlog" style="height:26vh"></pre></article>
+</section>
+<section hidden id="settings"><form id="prefs"><article class="box"><h3>推理 API</h3><p>管理端口独立运行。修改以下参数前，请停止引擎。</p><div class="fields">
+<label>监听范围<select name="host"><option value="0.0.0.0">所有 IPv4 网卡 · 0.0.0.0</option><option value="127.0.0.1">仅本机 · 127.0.0.1</option></select></label>
+<label>API 端口<input name="port" type="number" min="1" max="65535" required></label>
+<label>新 API Key<input name="key" type="password" autocomplete="new-password" placeholder="留空保留原密钥"></label>
+<label class="toggle"><input type="checkbox" name="reset">生成新的随机 API Key</label></div>
+<button type="button" id="reveal">显示当前 API Key</button><code hidden id="current"></code></article>
+<article class="box"><h3>引擎与模型</h3>
+<div class="fields"><label>性能模式<select name="preset"><option value="standard">标准 · 保留旧版参数</option><option value="edit">代码改写 · 宽复制与长文缓存</option><option value="fast">快速预填充 · KV8 与加速计算</option></select></label>
+<small>代码改写模式额外占用约 0.6 GB。快速预填充会改变部分计算精度，不保证每种任务都更快。对比测试请保持上下文、槽位及模型一致。</small></div><div class="fields"><label>上下文长度 · token<input name="ctx" type="number" min="1024" step="256" max="1048576" required></label><label>KV 缓存 · GiB<input name="kv" type="number" min="0" max="128" required></label><label>并发槽位<input name="slots" type="number" min="1" max="32" required></label><label class="toggle"><input name="vision" type="checkbox">开启图片理解</label><label class="toggle"><input name="auto" type="checkbox">管理服务启动时自动加载模型</label><label class="toggle"><input name="mirror" type="checkbox">使用 hf-mirror.com 下载</label></div><small>这些引擎参数适用于控制台启动的进程。实际可用上下文和并发取决于设备内存。</small></article><button class="primary" id="save">保存配置</button></form></section>
+<section hidden id="logs"><article class="box"><div class="row"><h3>引擎与任务日志</h3><label><input type="checkbox" id="follow" checked> 自动滚动</label></div><p>保留当前管理进程最近 300 行输出</p><pre id="console"></pre></article></section>
+</main></div><script src="/app.js"></script></body></html>

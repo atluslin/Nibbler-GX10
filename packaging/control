@@ -1,0 +1,12 @@
+Package: nibbler-gx10
+Version: 0.4.4-gx10.1
+Section: science
+Priority: optional
+Architecture: arm64
+Maintainer: GX10 Local Build <noreply@localhost.invalid>
+Installed-Size: 53144
+Depends: libc6 (>= 2.38), libstdc++6 (>= 14), libgcc-s1 (>= 4.5), libcurl4t64, python3 (>= 3.10), curl, ca-certificates, procps, bash, coreutils, sed, grep
+Description: Experimental Nibbler inference runtime for ASUS GX10 (GB10)
+ Linux ARM64 CLI, Chinese WebUI and HTTP inference server. Native sm_121a
+ kernels and static CUDA runtime. Requires a working GB10 NVIDIA driver.
+ Model weights are downloaded separately by the user with nibbler-gx10 up.

@@ -1,0 +1,21 @@
+set(FP4_ALL_COMPONENTS
+    src/json
+    src/net
+    src/text
+    src/chat
+    src/media
+    src/server
+    src/gpu
+    src/model
+    src/load
+    src/kern/gdn
+    src/kern/qsa
+    src/kern/prod
+    src/kern/moe
+    src/kern/head
+    src/kern/hc
+    src/kern/ple
+    src/kern/draft
+    src/vision
+    src/engine
+)

@@ -1,0 +1,447 @@
+#include "src/model/cli.h"
+// main.cpp - nibbler.exe, the server program: the real engine (src/engine, linked when that component is built), or with
+// --fake the FakeEngine, which serves every route with deterministic replies at a chosen speed. Images and video: the
+// GPU tower (src/vision, when built) before the engine, or the CPU fake tower with --fake; --no-vision leaves it out.
+// On Linux the program is `nibbler`; SIGINT (Ctrl+C), SIGTERM (systemd, kill) and SIGHUP (the terminal went away) stop
+// it as Ctrl+C and a closed console do on Windows.
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/eventfd.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <csignal>
+
+#include "src/sys/linux.h"
+#endif
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <memory>
+#include <string>
+
+#include "src/json/writer.h"
+#include "src/model/paths.h"
+#include "src/server/fake_engine.h"
+#include "src/server/server.h"
+#include "src/server/vision.h"
+#ifdef FP4_WITH_VISION
+#include "src/server/gpu_tower.h"
+#endif
+#include "src/text/tokenizer.h"
+
+namespace {
+
+#ifdef _WIN32
+HANDLE g_quit = nullptr;
+
+BOOL WINAPI on_ctrl(DWORD) {
+    SetEvent(g_quit);
+    return TRUE;
+}
+
+// The folder of nibbler.exe: an installed server finds its models in <exe dir>\..\models.
+std::filesystem::path exe_dir() {
+    std::wstring path(32768, L'\0');
+    const DWORD n = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+    if (n == 0 || n >= path.size()) return {};
+    path.resize(n);
+    return std::filesystem::path(path).parent_path();
+}
+#else
+// The stop signal's way to the main thread: the handler adds to this eventfd's counter and main sleeps in a read of
+// it. write() is on the list of calls a signal handler may make, the counter keeps a signal that arrives before the
+// read, and nothing has to be blocked: threads and the programs the server starts (ffmpeg) keep the default signal
+// mask, which blocking the signals for sigwait() would have handed down to them.
+int g_quit = -1;
+
+void on_stop_signal(int) {
+    const int saved = errno;   // the interrupted code may be between a call and its look at errno
+    const uint64_t one = 1;
+    (void)!write(g_quit, &one, sizeof one);
+    errno = saved;
+}
+
+// Sleeps until SIGINT or SIGTERM (or SIGHUP, unless the program was started with it ignored, as nohup does).
+// The first signal starts the clean stop; then the signals get their default action back, so a second one ends a
+// stop that hangs. Returns false when the wait could not be set up.
+bool wait_for_stop_signal() {
+    g_quit = eventfd(0, EFD_CLOEXEC);
+    if (g_quit < 0) return false;
+    struct sigaction sa {};
+    sa.sa_handler = on_stop_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART;   // a thread the signal lands on goes on with the call it was in
+    struct sigaction hup {};
+    const bool with_hup = sigaction(SIGHUP, nullptr, &hup) == 0 && hup.sa_handler != SIG_IGN;
+    sigaction(SIGINT, &sa, nullptr);
+    sigaction(SIGTERM, &sa, nullptr);
+    if (with_hup) sigaction(SIGHUP, &sa, nullptr);
+    uint64_t n = 0;
+    while (read(g_quit, &n, sizeof n) < 0 && errno == EINTR) {
+    }
+    std::signal(SIGINT, SIG_DFL);
+    std::signal(SIGTERM, SIG_DFL);
+    if (with_hup) std::signal(SIGHUP, SIG_DFL);
+    return true;
+}
+
+// The folder of nibbler: an installed server finds its models in <program dir>/../models.
+std::filesystem::path exe_dir() { return fp4::sys::exe_path().parent_path(); }
+#endif
+
+// The words of the option texts that differ between the systems.
+#ifdef _WIN32
+#define FP4_SEP "\\"
+#define FP4_HOST_RAM "Windows RAM"
+#define FP4_HOST_MEMORY "Windows memory"
+#else
+#define FP4_SEP "/"
+#define FP4_HOST_RAM "system RAM"
+#define FP4_HOST_MEMORY "system memory"
+#endif
+
+// The vision tower's device bytes for --plan, which does not load it: weights 0.83 GiB and workspace 0.27 GiB at
+// 16,384 patch rows (docs/design/vision.md 5, measured 2026-12-11), the embedding cache as set.
+[[maybe_unused]] double vision_plan_bytes(int64_t max_patch_rows, int64_t cache_rows) {   // unused without the engine
+#ifdef FP4_WITH_VISION
+    constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+    return 0.83 * kGiB + 0.27 * kGiB * static_cast<double>(max_patch_rows) / 16384.0 +
+           static_cast<double>(cache_rows) * fp4::server::kVisionWidth * 2.0;
+#else   // built without src/vision: a start loads no tower (see "built without src/vision" below), so none is counted
+    (void)max_patch_rows, (void)cache_rows;
+    return 0.0;
+#endif
+}
+
+// --plan's answer when no plan can be made (no model files): the same JSON shape with ok false.
+[[maybe_unused]] std::string plan_error(const std::string& message) {   // unused without the engine
+    std::string out(message.size() * 6 + 64, '\0');
+    fp4::json::Writer w(out.data(), out.size());
+    w.begin_object().key("format").integer(1).key("ok").boolean(false).key("error").string(message).end_object();
+    out.resize(w.size());
+    return out;
+}
+
+void usage() {
+    std::printf("nibbler %s - the Nibbler server\n", fp4::server::kVersion);
+    std::printf(
+        "  --fake                 serve with the fake engine (no GPU); without it the real engine (src/engine)\n"
+        "  --host ADDR            listen address (127.0.0.1; 0.0.0.0 for the LAN)\n"
+        "  --port N               port (8086)\n"
+        "  --alias NAME           model id (qwen4-35b-a3b-nibbler)\n"
+        "  --models DIR           models folder: DIR" FP4_SEP "qwen4-nvfp4, DIR" FP4_SEP "dflash2, DIR" FP4_SEP "w4" FP4_SEP "dense-nvfp4.safetensors\n"
+        "                         (default: the program's .." FP4_SEP "models if it exists, else this machine's own folders)\n"
+        "  --model-dir DIR        checkpoint folder (overrides the one in --models; the fake engine reads the tokenizer)\n"
+        "  --drafter-dir DIR      DFlash 2 drafter folder (overrides the one in --models)\n"
+        "  --w4-file FILE         dense_w4 side file (overrides the one in --models; NIBBLER_W4_FILE overrides this)\n"
+        "  --api-key KEY          require this key on every route but /health\n"
+        "  --ctx N                context (524288)\n"
+        "  --slots N              requests at once (8)\n"
+        "  --kv-gib G             memory for the conversation cache in GiB (0: auto, 4..16 from the free GPU share)\n"
+        "  --plan                 print what a start with these options would take on this PC as one line of JSON\n"
+        "                         (GPU and pinned " FP4_HOST_MEMORY ", the cache it would choose, and if it would not fit,\n"
+        "                         why and which GPU share would) and end: no GPU work, the model is not loaded\n"
+        "  --prompt-chunk N       largest prompt chunk: 8192 (default) or 16384 (long prompts read in half as many\n"
+        "                         chunks, maybe 1-2 %% faster, ~1.2 GB more GPU memory taken from the conversation cache)\n"
+        "  --kv8                  the conversation cache as 8-bit codes: long prompts read faster and twice the context\n"
+        "                         fits; writing speed about the same (default: 16-bit)\n"
+        "  --prompt-r16           prompts read on the 8-bit path (4,096 tokens and more, see --prompt-k8-min) keep\n"
+        "                         the model's inner streams in 16-bit while they are read: reads them ~5 %% faster,\n"
+        "                         changes the numbers slightly (default: 32-bit)\n"
+        "  --prompt-hc2           with --prompt-r16: those prompts' hyper-connection reads run the faster kernels\n"
+        "                         (the fold once, cheaper gates): reads them a few %% faster, changes the numbers in\n"
+        "                         the last bits (default: off)\n"
+        "  --prompt-gdnc          prompts read on the 8-bit path (4,096 tokens and more, see --prompt-k8-min) run\n"
+        "                         the GDN scan in chunked form on tensor cores (16 tokens at a time, 16-bit operands):\n"
+        "                         reads them ~4-5 %% faster, changes the numbers slightly (default: the exact\n"
+        "                         token-by-token scan)\n"
+        "  --prompt-k4x2          prompts read on the 8-bit path (4,096 tokens and more, see --prompt-k8-min) run\n"
+        "                         the routed experts' inputs as two 4-bit terms each (both products on the 4-bit\n"
+        "                         tensor rate, the weights as stored): reads them faster, closer to 16-bit than\n"
+        "                         8-bit inputs (default: on)\n"
+        "  --no-prompt-k4x2       prompts read on the 8-bit path run the routed experts' inputs in 8-bit, as servers\n"
+        "                         up to 0.4.1 did by default\n"
+        "  --prompt-a16           with --kv8: prompts read on the 8-bit path (4,096 tokens and more, see\n"
+        "                         --prompt-k8-min) run their attention with 16-bit q and weights (one tensor-core\n"
+        "                         product instead of two): changes the numbers slightly (default: off)\n"
+        "  --prompt-k8-min N      prompts of N tokens and more are read on the 8-bit path (default 4096; 0: every\n"
+        "                         prompt). 0 read the writing tests' ~1K-token prompts 13-21 %% faster with writing\n"
+        "                         speed about the same (2026-12-16); --prompt-r16, --prompt-gdnc and\n"
+        "                         --prompt-k4x2 follow it\n"
+        "  --copy-wide N          after a confirmed copy from the prompt, a round of one request may verify up to\n"
+        "                         N rows (0 off, 64, 128; default off): with 128 rewrites and edits 8-61 %% faster,\n"
+        "                         new code, tests and thinking unchanged (2026-12-17); greedy output the same,\n"
+        "                         sampled output distributed the same; +0.6 GB GPU memory\n"
+        "  --snap-stride N        long prompts also keep a snapshot every N tokens (whole prompt chunks) and where\n"
+        "                         they leave the cached prefix: a new conversation about the same long document\n"
+        "                         resumes near its end (104K-token document, new question: 15.5 s -> 0.9 s, a third\n"
+        "                         question 0.03 s); 0 off (default); reads give the same tokens on and off (a\n"
+        "                         resumed read rounds like any cache hit); no extra GPU memory\n"
+        "  --host-cache-gib N     keep conversations the GPU cache evicts in N GiB of " FP4_HOST_RAM " (pinned, taken at\n"
+        "                         start; 0 off, the default): a later turn copies them back instead of reading the\n"
+        "                         whole prompt again (47K tokens: 72 ms to the first token instead of 6.3 s, 120K:\n"
+        "                         89 ms instead of 17.8 s); the same tokens. 1 GiB holds ~92K tokens with --kv8\n"
+        "                         (~49K without) plus 74 MB per snapshot, up to 4 per conversation\n"
+        "  --qsa-key16            writing picks the attended groups from a 16-bit copy of the index keys (the same\n"
+        "                         groups, the same tokens): +4 %% at 128K tokens, +16 %% at 512K, +30 %% at 1M; the copy\n"
+        "                         takes 660 bytes per token inside --kv-gib (5 %% fewer tokens fit; default off)\n"
+        "  --build-info TEXT      /props build_info (\"basalt-compatible nibbler <version>\": llmtop reads /metrics then)\n"
+        "  --late-system-as-user  system messages after the first become user turns (Basalt's choice)\n"
+        "  --answer-room N        tokens of a thinking request's cap kept for the answer (-1 Basalt's rule, 0 off)\n"
+        "  --thinking-loop N      this many equal tokens in a row end the thinking (256; 0 off)\n"
+        "  --allowed-host NAME    without a key: a Host name to answer besides IPs and localhost (\"*\" any)\n"
+        "  --trusted-origin URL   without a key: a web page origin allowed to POST (\"*\" any)\n"
+        "  --no-vision            no images and video: no tower in memory, the KV pool as without vision\n"
+        "  --image-max-pixels N   larger pictures are resized down to this many pixels (4194304 = 2048 x 2048,\n"
+        "                         4096 rows, also the most; also sizes the tower's workspace)\n"
+        "  --image-cache-mib N    the embedding cache of tower rows (512; 4 KiB per row)\n"
+        "  --no-image-fetch       no downloads: http(s) image and video URLs are refused, and pictures a client's\n"
+        "                         fetch tool read as text stay as sent (default: fetched, 20 MiB and 20 s at most)\n"
+        "  --fake-think-control  fake: the engine ends the thinking itself (engine_api.h ThinkControl)\n"
+        "  --fake-speed T       fake: tokens written per second per request (150)\n"
+        "  --fake-read T          fake: prompt tokens read per second (6500)\n"
+        "  --fake-round N         fake: tokens per round (4)\n"
+        "  --fake-reply N         fake: tokens of the default answer (200)\n");
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+#ifndef _WIN32
+    // A client that hangs up while it is written to, or an ffmpeg that ends before it has read its input, must give
+    // the writer an error (EPIPE), not end the server. Set before any thread starts.
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
+    fp4::server::ServerConfig cfg;
+    if (const char* key=std::getenv("NIBBLER_API_KEY")) cfg.api_key=key;
+    cfg.vision.image_fetch=false;
+    fp4::server::FakeOptions fo;
+    fp4::model::ModelFlags mf;
+    bool fake = false;
+    bool plan = false;   // --plan
+    double kv_gib = 0;   // --kv-gib: 0 = auto
+    int prompt_chunk = 0;   // --prompt-chunk: 0 = the engine's default
+    bool kv8 = false;       // --kv8
+    bool prompt_r16 = false;   // --prompt-r16
+    bool prompt_hc2 = false;   // --prompt-hc2
+    bool prompt_gdnc = false;   // --prompt-gdnc
+    int prompt_k4x2 = -1;       // --prompt-k4x2 1, --no-prompt-k4x2 0, -1: the engine's default (on)
+    bool prompt_a16 = false;    // --prompt-a16
+    int copy_wide = -1;         // --copy-wide: -1 = the engine's default (off or NIBBLER_COPY_WIDE)
+    double host_cache_gib = -1; // --host-cache-gib: -1 = the engine's default (off or NIBBLER_HOST_CACHE_GIB)
+    bool qsa_key16 = false;     // --qsa-key16
+    int prompt_k8_min = -1;     // --prompt-k8-min: -1 = the engine's default (4,096 or NIBBLER_PROMPT_K8_MIN)
+    int snap_stride = -1;       // --snap-stride: -1 = the engine's default (off or NIBBLER_SNAP_STRIDE)
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        const bool has = i + 1 < argc;
+        auto next = [&]() -> std::string { return argv[++i]; };
+        if (a == "--fake") fake = true;
+        else if (a == "--plan") plan = true;
+        else if (a == "--host" && has) cfg.address = next();
+        else if (a == "--port" && has) cfg.port = static_cast<uint16_t>(fp4::cli::number(a,next(),1,65535));
+        else if (a == "--alias" && has) cfg.model_id = next();
+        else if (a == "--models" && has) mf.models = next();
+        else if (a == "--model-dir" && has) mf.model_dir = next();
+        else if (a == "--drafter-dir" && has) mf.drafter_dir = next();
+        else if (a == "--w4-file" && has) mf.w4_file = next();
+        else if (a == "--api-key" && has) cfg.api_key = next();
+        else if (a == "--ctx" && has) fo.n_ctx = fp4::cli::context(next());
+        else if (a == "--slots" && has) fo.slots = fp4::cli::number(a,next(),1,32);
+        else if (a == "--kv-gib" && has) kv_gib = fp4::cli::number(a,next(),0.0,128.0);
+        else if (a == "--prompt-chunk" && has) prompt_chunk = fp4::cli::number(a,next(),0,16384);
+        else if (a == "--kv8") kv8 = true;
+        else if (a == "--prompt-r16") prompt_r16 = true;
+        else if (a == "--prompt-hc2") prompt_hc2 = true;
+        else if (a == "--prompt-gdnc") prompt_gdnc = true;
+        else if (a == "--prompt-k4x2") prompt_k4x2 = 1;
+        else if (a == "--no-prompt-k4x2") prompt_k4x2 = 0;
+        else if (a == "--prompt-a16") prompt_a16 = true;
+        else if (a == "--copy-wide" && has) copy_wide = fp4::cli::number(a,next(),0,1048576);
+        else if (a == "--host-cache-gib" && has) host_cache_gib = fp4::cli::number(a,next(),0.0,128.0);
+        else if (a == "--qsa-key16") qsa_key16 = true;
+        else if (a == "--prompt-k8-min" && has) prompt_k8_min = fp4::cli::number(a,next(),0,1048576);
+        else if (a == "--snap-stride" && has) snap_stride = fp4::cli::number(a,next(),0,1048576);
+        else if (a == "--build-info" && has) cfg.build_info = next();
+        else if (a == "--late-system-as-user") cfg.late_system_as_user = true;
+        else if (a == "--answer-room" && has) cfg.answer_room = fp4::cli::number(a,next(),-1,1048576);
+        else if (a == "--thinking-loop" && has) cfg.thinking_loop_tokens = fp4::cli::number(a,next(),0,1048576);
+        else if (a == "--allowed-host" && has) cfg.allowed_hosts.push_back(next());
+        else if (a == "--trusted-origin" && has) cfg.trusted_origins.push_back(next());
+        else if (a == "--vision") cfg.vision.enabled=true;
+        else if (a == "--no-vision") cfg.vision.enabled = false;
+        else if (a == "--image-max-pixels" && has) cfg.vision.image_max_pixels = fp4::cli::number(a,next(),1,4194304);
+        else if (a == "--image-cache-mib" && has) cfg.vision.cache_mib = fp4::cli::number(a,next(),16,65536);
+        else if (a == "--no-image-fetch") cfg.vision.image_fetch = false;
+        else if (a == "--fake-think-control") fo.think_control = true;
+        else if (a == "--fake-speed" && has) fo.decode_tok_s = fp4::cli::number(a,next(),0.01,100000000.0);
+        else if (a == "--fake-read" && has) fo.prompt_tok_s = fp4::cli::number(a,next(),0.01,100000000.0);
+        else if (a == "--fake-round" && has) fo.tokens_per_round = fp4::cli::number(a,next(),1,256);
+        else if (a == "--fake-reply" && has) fo.reply_tokens = fp4::cli::number(a,next(),1,1048576);
+        else {
+            usage();
+            return a == "--help" || a == "-h" ? 0 : 2;
+        }
+    }
+    cfg.fake=fake;
+    if (fake && plan) return 2;
+    if (!plan && cfg.address!="localhost" && cfg.address!="127.0.0.1" && cfg.api_key.empty()) {
+        std::fputs("Set NIBBLER_API_KEY before binding to a non-local address.\n",stderr);
+        return 2;
+    }
+#ifndef FP4_WITH_ENGINE
+    if (!fake) {
+        std::fprintf(stderr, "nibbler: built without src/engine; start with --fake\n");
+        return 2;
+    }
+    // The engine's options are read above and have no user in this build (GCC warns about each otherwise).
+    (void)kv_gib, (void)prompt_chunk, (void)kv8, (void)prompt_r16, (void)prompt_hc2, (void)prompt_gdnc, (void)prompt_k4x2;
+    (void)prompt_a16, (void)copy_wide, (void)host_cache_gib, (void)qsa_key16, (void)prompt_k8_min, (void)snap_stride;
+#endif
+
+    // 4,194,304 pixels = 16,384 patch rows, the largest call the tower's workspace is sized and measured for.
+    if (cfg.vision.image_max_pixels < cfg.vision.image_min_pixels || cfg.vision.image_max_pixels > 4'194'304 ||
+        cfg.vision.cache_mib < 16 || cfg.vision.cache_mib > 65536) {
+        std::fprintf(stderr, "nibbler: --image-max-pixels must be %lld..4194304 and --image-cache-mib 16..65536\n",
+                     static_cast<long long>(cfg.vision.image_min_pixels));
+        return 2;
+    }
+    // The tower first: it must outlive the engine (a running request holds rows of its cache), and on the GPU it is
+    // allocated before Engine::open so the automatic KV pool is sized from what is left (design 5 step 7).
+    // Workspace: the largest picture (pixels / 256 patch rows) or a video frame group (768 rows = 3072 patches).
+    const int64_t max_patch_rows = std::max<int64_t>(cfg.vision.image_max_pixels / 256, 4096);
+    const int64_t cache_rows = cfg.vision.cache_mib * (1 << 20) / (fp4::server::kVisionWidth * 2);
+#ifdef FP4_WITH_ENGINE
+    auto engine_settings = [&](const fp4::model::ModelPaths& paths) {
+        fp4::Settings es;
+        es.model_dir = paths.model_dir;
+        es.drafter_dir = paths.drafter_dir;
+        es.w4_file = paths.w4_file;
+        es.max_context = fo.n_ctx;
+        es.slots = fo.slots;
+        es.kv_gib = kv_gib;
+        es.prompt_chunk = prompt_chunk;
+        es.kv8 = kv8;
+        es.prompt_r16 = prompt_r16;
+        es.prompt_hc2 = prompt_hc2;
+        es.prompt_gdnc = prompt_gdnc;
+        es.prompt_k4x2 = prompt_k4x2;
+        es.prompt_a16 = prompt_a16;
+        es.prompt_k8_min = prompt_k8_min;
+        es.copy_wide = copy_wide;
+        es.snap_stride = snap_stride;
+        es.host_cache_gib = host_cache_gib;
+        es.qsa_key16 = qsa_key16;
+        return es;
+    };
+#endif
+    if (plan) {   // stdout holds the JSON alone
+#ifdef FP4_WITH_ENGINE
+        const fp4::model::ModelPaths pp = fp4::model::find_models(mf, exe_dir());
+        std::string json;
+        if (std::string missing = fp4::model::missing_model_file(pp, true, true); !missing.empty()) {
+            while (!missing.empty() && (missing.back() == '\n' || missing.back() == '\r')) missing.pop_back();
+            json = plan_error(missing);
+        } else {
+            json = fp4::Engine::plan(engine_settings(pp),
+                                     cfg.vision.enabled ? vision_plan_bytes(max_patch_rows, cache_rows) : 0.0);
+        }
+        std::printf("%s\n", json.c_str());
+        return json.find("\"ok\":true") != std::string::npos ? 0 : 1;
+#else
+        std::fprintf(stderr, "nibbler: built without src/engine: --plan needs it\n");
+        return 2;
+#endif
+    }
+
+    // Where the model files are, and all there before anything big starts (the fake engine needs the tokenizer only).
+    const fp4::model::ModelPaths mp = fp4::model::find_models(mf, exe_dir());
+    std::printf("nibbler: model files: %s\n", fp4::model::describe_models(mp).c_str());
+    std::fflush(stdout);
+    if (const std::string missing = fp4::model::missing_model_file(mp, !fake, true); !missing.empty()) {
+        std::fprintf(stderr, "nibbler: %s", missing.c_str());
+        return 1;
+    }
+    const std::string& model_dir = mp.model_dir;
+    if (std::filesystem::path(model_dir).filename() == "qwen4-lelabs") cfg.checkpoint = "lelabs";
+    std::printf("GX10 checkpoint: %s (%s)\n",cfg.checkpoint.c_str(),model_dir.c_str());
+
+    fp4::text::Tokenizer tok;
+    std::string err;
+    if (!tok.load(model_dir, &err)) {
+        std::fprintf(stderr, "nibbler: tokenizer (%s): %s\n", model_dir.c_str(), err.c_str());
+        return 1;
+    }
+    // The tower first: it must outlive the engine (a running request holds rows of its cache), and on the GPU it is
+    // allocated before Engine::open so the automatic KV pool is sized from what is left (design 5 step 7).
+    std::unique_ptr<fp4::server::TowerBackend> tower;
+    if (cfg.vision.enabled) {
+        if (fake) {
+            tower = fp4::server::make_fake_tower(cache_rows, max_patch_rows);
+        } else {
+#ifdef FP4_WITH_VISION
+            auto t = fp4::server::open_gpu_tower({model_dir, max_patch_rows, cache_rows});
+            if (!t) {
+                std::fprintf(stderr, "nibbler: the vision tower did not start: %s (start with --no-vision to serve text only)\n",
+                             t.error().message.c_str());
+                return 1;
+            }
+            tower = std::move(*t);
+#else
+            std::printf("nibbler: built without src/vision: images and video are off\n");
+#endif
+        }
+        if (tower) std::printf("nibbler: vision: %s; pictures up to %lld pixels; http(s) URLs %s\n", tower->describe().c_str(),
+                               static_cast<long long>(cfg.vision.image_max_pixels),
+                               cfg.vision.image_fetch ? "fetched" : "refused (--no-image-fetch)");
+    } else {
+        std::printf("nibbler: vision off (--no-vision)\n");
+    }
+    std::unique_ptr<fp4::Engine> engine;
+    if (fake) {
+        cfg.model_path = model_dir + " (fake engine)";
+        engine = std::make_unique<fp4::server::FakeEngine>(tok, fo);
+    } else {
+#ifdef FP4_WITH_ENGINE
+        auto e = fp4::Engine::open(engine_settings(mp));
+        if (!e) {
+            std::fprintf(stderr, "nibbler: the engine did not start: %s\n", e.error().message.c_str());
+            return 1;
+        }
+        engine = std::move(*e);
+        cfg.model_path = model_dir;
+#endif
+    }
+    fp4::server::ApiServer server(cfg, *engine, tok, tower.get());
+    if (!server.start()) {
+        std::fprintf(stderr, "nibbler: %s\n", server.error());
+        return 1;
+    }
+    if (fake)
+        std::printf("nibbler: fake engine, %s on http://%s:%u, %d slots, context %d, %.0f tok/s, read %.0f tok/s\n",
+                    cfg.model_id.c_str(), cfg.address.c_str(), server.port(), fo.slots, fo.n_ctx, fo.decode_tok_s,
+                    fo.prompt_tok_s);
+    else
+        std::printf("nibbler: engine, %s on http://%s:%u, context %d\n", cfg.model_id.c_str(), cfg.address.c_str(),
+                    server.port(), engine->status().n_ctx);
+    std::fflush(stdout);
+#ifdef _WIN32
+    g_quit = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    SetConsoleCtrlHandler(on_ctrl, TRUE);
+    WaitForSingleObject(g_quit, INFINITE);
+#else
+    if (!wait_for_stop_signal()) {
+        std::fprintf(stderr, "nibbler: the wait for a stop signal could not be set up (%s)\n", std::strerror(errno));
+        server.stop(2000);
+        return 1;
+    }
+#endif
+    std::printf("nibbler: stopping\n");
+    server.stop(2000);
+    return 0;
+}

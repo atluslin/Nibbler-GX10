@@ -1,0 +1,155 @@
+#!/bin/bash
+# Installed entry point. Resolving this script also supports a user-local dpkg-deb -x.
+set -euo pipefail
+self=$(readlink -f -- "$0")
+root=$(cd -- "$(dirname "$self")/../lib/nibbler-gx10" && pwd -P)
+export PREFIX="$root"
+export PYTHONDONTWRITEBYTECODE=1
+bin="$root/bin"
+scripts="$root/gx10"
+export GX10_CHECKPOINT="${GX10_CHECKPOINT:-nvidia}"
+case "$GX10_CHECKPOINT" in nvidia|lelabs) ;; *) echo '请选择 nvidia 或 lelabs' >&2; exit 2;; esac
+action=${1:---help}
+if (($#)); then shift; fi
+usage(){
+cat <<'HELP'
+Nibbler GX10 0.4.4-gx10.1 · Linux ARM64 · GB10
+用法  nibbler-gx10 <命令>
+  web           启动中文 WebUI，默认 0.0.0.0:8086，可设置 WEB_HOST、WEB_PORT
+  web-key       查看独立管理密钥（首次自动生成）
+  GX10_CHECKPOINT=lelabs nibbler-gx10 up    下载并运行 Le-Labs，默认 nvidia
+  up            首次运行。检查 GPU，补齐并校验约 48.44 GB 模型，然后启动服务
+  config        查看已保存配置。config --port 9090 --api-key 隐藏输入密钥并保存
+  config --host 127.0.0.1   改为仅本机访问。--host 0.0.0.0 恢复全网卡监听
+  config --reset-key        重新生成随机密钥。修改配置后需要重启服务
+  key           显示本终端将使用的 API Key，请勿分享终端截图
+  start         日常启动，仅使用已有权重，按 Ctrl+C 停止
+  check         运行主机自检与 NVFP4 GPU 探针，不下载模型
+  paths         显示程序、模型和实机验收日志目录
+  fetch         探针通过后补齐并完整校验模型，不启动
+  verify        离线校验全部模型 SHA-256
+  plan          根据已有模型文件头估算内存，不使用 GPU
+  spark-check [--quick] [--out 文件]    对已就绪引擎进行代码、中文、思考及预填充测试
+  smoke         从另一个终端检查正在运行的真实推理接口
+  accept        实机验收（先停服务）。验证权重、两种解码及 HTTP 接口
+  run --chat "问题"   直接运行一次命令行推理（先停服务）
+  selftest      下载或复用约 4.8 MB 分词文件，运行模拟接口测试，不执行 CUDA
+  --version     输出引擎版本
+
+默认监听 0.0.0.0:8085，首次使用自动生成密钥，仅限可信网络，模型名 qwen4-35b-a3b-nibbler
+可在命令前设置 MODELS、HF_ENDPOINT、HOST、PORT、CTX、KV_GIB、SLOTS 或 NIBBLER_API_KEY。
+HELP
+}
+case "$action" in
+  help|--help|-h) usage;exit 0;;
+  config) exec python3 -I "$scripts/config.py" config "$@";;
+  key) if (($#)); then usage >&2;exit 2;fi
+       exec python3 -I "$scripts/config.py" key;;
+  run|spark-check) ;;
+  web|web-key|up|start|check|fetch|verify|plan|smoke|accept|selftest|paths|--version)
+    if (($#));then echo '此命令没有附加参数。使用 nibbler-gx10 --help 查看用法。' >&2; exit 2;fi;;
+  *) usage >&2;exit 2;;
+esac
+if [[ $action == --version ]];then "$bin/nibbler" --help | sed -n '1p';exit;fi
+data="${XDG_DATA_HOME:-$HOME/.local/share}/nibbler-gx10"
+export GX10_LOG_HOME="${XDG_STATE_HOME:-$HOME/.local/state}/nibbler-gx10"
+# Prefer the most complete of these known layouts. Never search other user data.
+if [[ -z ${MODELS:-} ]]; then
+    MODELS=$(python3 -I - "$data/models" "$HOME/Nibbler-GX10-r2/models" "$HOME/Nibbler-GX10/models" "$HOME/.local/nibbler-gx10-r2/models" "$HOME/.local/nibbler-gx10/models" "$root/installer/models.json" <<'PY'
+import sys,json
+from pathlib import Path
+m=json.loads(Path(sys.argv[-1]).read_bytes())
+files=[f for i in m['checkpoints']['choices'] if i['id'] in ('nvidia','lelabs') for f in i['files']]+[i for i in m['files'] if i['dir']!='qwen4-nvfp4']
+def score(root):
+    n=partial=0
+    for f in files:
+        p=root/f['dir']/f['name']
+        try:
+            if p.is_file() and p.stat().st_size==f['size']: n+=f['size']
+            tmp=p.with_name(p.name+'.part')
+            if tmp.is_file(): partial+=min(tmp.stat().st_size,f['size'])
+        except OSError: pass
+    return n+partial,n
+print(max(map(Path,sys.argv[1:-1]),key=score))
+PY
+)
+fi
+MODELS=$(realpath -m -- "$MODELS")
+export MODELS
+if [[ $action == paths ]];then
+    echo "命令行模型  $GX10_CHECKPOINT"
+    printf '程序  %s\n模型  %s\n日志  %s\n' "$root" "$MODELS" "$GX10_LOG_HOME"
+    exit 0
+fi
+case "$action" in
+  web|web-key) exec python3 -I "$root/web/manage.py" "$action" "$self";;
+  up|start|smoke|spark-check)
+    resolved=$(python3 -I "$scripts/config.py" resolve)
+    mapfile -t values <<< "$resolved"
+    export HOST="${values[0]}" PORT="${values[1]}" NIBBLER_API_KEY="${values[2]}"
+    unset resolved values
+    export GX10_SMOKE_HOST="$HOST"
+    if [[ $HOST == 0.0.0.0 ]]; then export GX10_SMOKE_HOST=127.0.0.1;fi;;
+  accept|selftest) export HOST=127.0.0.1 GX10_SMOKE_HOST=127.0.0.1;;
+esac
+if [[ $action == spark-check ]]; then
+    exec python3 -I "$scripts/spark-check.py" "$@"
+fi
+source "$scripts/runtime.sh"
+models(){ python3 -I "$scripts/models.py" "$@"; }
+check(){
+    "$bin/gx10-check"
+    "$bin/gx10-probe" || { echo 'GB10 探针失败。请先检查 nvidia-smi 和系统驱动。未启动下载。' >&2;return 1; }
+}
+fetch(){
+    printf '模型目录  %s\n' "$MODELS"
+    if models --check >/dev/null 2>&1; then models --verify
+    else
+        echo '将补齐缺少的模型文件。全套约 48.44 GB，网络中断后可重试。'
+        models
+    fi
+}
+port_check(){
+    python3 -I - "${PORT:-8085}" <<'PY'
+import socket,sys,os
+v=sys.argv[1]
+if not (v.isascii() and v.isdecimal() and len(v)<=5 and 0<int(v)<65536):
+    sys.exit('PORT 必须为 1 到 65535 之间的整数')
+with socket.socket() as s:
+    s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+    try: s.bind((os.environ['HOST'],int(v)))
+    except OSError as e: sys.exit(f'监听地址 {os.environ["HOST"]}:{v} 不可用，请换一个 PORT 或停止已有服务。{e}')
+PY
+}
+case "$action" in
+  check) check;;
+  verify) models --verify;;
+  up|start)
+    port_check
+    if [[ $action == up ]];then
+        check
+        fetch
+    elif ! models --check >/dev/null 2>&1;then
+        models --check || true
+        echo '请核对 MODELS 路径，首次使用可运行 nibbler-gx10 up。' >&2
+        exit 1
+    fi
+    echo "模型版本  $GX10_CHECKPOINT"
+    echo "监听地址  $HOST:$PORT  本机 API  http://$GX10_SMOKE_HOST:$PORT/v1"
+    echo "查看密钥请另开终端执行 nibbler-gx10 key。HTTP 无 TLS，请勿开放到公网。"
+    if [[ $HOST == 0.0.0.0 ]]; then echo "局域网 API  http://<GX10局域网IP>:$PORT/v1"; fi
+    exec bash "$scripts/serve.sh";;
+  fetch) check; fetch;;
+  plan) models --check >&2
+    case "${VISION:-0}" in 0) vision=--no-vision;;1) vision=--vision;;*) echo 'VISION 必须为 0 或 1' >&2;exit 2;; esac
+    exec "$bin/nibbler" --models "$MODELS" --ctx "${CTX:-32768}" --slots "${SLOTS:-1}" --kv-gib "${KV_GIB:-4}" "$vision" "${gx_perf[@]}" --plan;;
+  smoke) exec python3 -I "$scripts/smoke.py" --expect cuda --extended;;
+  accept) export PORT="${PORT:-18086}";port_check;exec bash "$scripts/accept.sh";;
+  run)
+    if (($#==0)) || [[ $1 == --help || $1 == -h ]];then exec "$bin/nibbler-run" --help; fi
+    models --check
+    exec "$bin/nibbler-run" --models "$MODELS" --ctx "${CTX:-32768}" --kv-gib "${KV_GIB:-4}" "$@";;
+  selftest) export PORT="${PORT:-18085}";port_check
+    if ! models --tokenizer-only --verify >/dev/null 2>&1;then models --tokenizer-only;fi
+    exec bash "$scripts/validate.sh";;
+esac

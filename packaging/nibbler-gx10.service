@@ -1,0 +1,16 @@
+[Unit]
+Description=Nibbler GX10 WebUI and managed inference engine
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/nibbler-gx10 web
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=35
+KillMode=mixed
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target
